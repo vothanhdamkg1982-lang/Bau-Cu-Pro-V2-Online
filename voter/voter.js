@@ -1,7 +1,14 @@
 'use strict';
 const BASE=window.BAUCU_CONFIG.url, $=id=>document.getElementById(id);
 const UUID=/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i, KEY=/^sb_publishable_[A-Za-z0-9_-]{1,180}$/, QR=/^[a-f0-9]{64}$/;
-const STORE='baucu-v21-eb100-online';let room='',key='',qr='',session=null,joined=false,busy=false,ballot=null,last=null,selected=new Set(),uncertain=false,stopped=false,pollTask=null,verifiedAt=0;
+// Separate by application, Supabase project and room. Never store ballot choices or QR tokens.
+const LEGACY_STORE='baucu-v21-eb100-online';
+const STORE='baucu-pro-v21-eb100:wgrqfolvibzyzbcqqznd:delegate:';
+const TAB_ROOM=STORE+'tab-room';
+let room='',key='',qr='',session=null,joined=false,busy=false,ballot=null,last=null,selected=new Set(),uncertain=false,stopped=false,pollTask=null,verifiedAt=0,signupPending=false,blocked=false,hadRecord=false,expectedRecord=false;
+const recordKey=()=>STORE+room;
+const storageError=()=>Error('Không đọc/ghi được phiên trên trình duyệt này. Không tạo phiên mới. Liên hệ ban tổ chức.');
+const recoveryError=()=>Error('Không thể khôi phục phiên cũ. Không tự tạo mã mới; liên hệ ban tổ chức để xác minh và chuyển quyền.');
 let selectionMode='touch', numberError='';
 function parseNumbers(raw,candidates,limit){
  if(raw.length>4096)return {error:'Nội dung quá dài. Tối đa 500 STT.'};
@@ -75,22 +82,54 @@ function state(s,tone='neutral',label='THÔNG TIN'){
  document.body.classList.toggle('voted',tone==='success');
 }
 function connection(){const el=$('connection');const message=navigator.onLine===false?'Mất mạng · Nộp phiếu bị khóa':uncertain?'Chưa xác định kết quả gửi · Đang đối chiếu':last&&verifiedAt?'Đã xác minh máy chủ lúc '+new Date(verifiedAt).toLocaleTimeString('vi-VN',{hour:'2-digit',minute:'2-digit'}):'Chưa xác minh trạng thái máy chủ';text(el,message);el.dataset.tone=navigator.onLine===false||uncertain?'warning':last&&verifiedAt?'verified':'neutral';}
-function save(){try{sessionStorage.setItem(STORE,JSON.stringify({room,key,session,joined,uncertain}));}catch{say('Trình duyệt không lưu được phiên. Không tải lại trang; nếu mất phiên hãy báo ban tổ chức.');}}
-function erase(){try{sessionStorage.removeItem(STORE);}catch{}session=null;joined=false;qr='';}
+function validSession(s){return s&&typeof s.access_token==='string'&&s.access_token.length>0&&typeof s.refresh_token==='string'&&s.refresh_token.length>0&&Number.isFinite(s.expires_at);}
+function save(){
+ const value=JSON.stringify({room,session,joined,uncertain,signupPending,blocked});
+ try{localStorage.setItem(recordKey(),value);if(localStorage.getItem(recordKey())!==value)throw Error();hadRecord=true;}
+ catch{throw storageError();}
+}
+function loadRecord(){
+ let raw,prior;
+ try{raw=localStorage.getItem(recordKey());prior=raw===null?null:JSON.parse(raw);}catch{throw storageError();}
+ if(raw!==null&&(!prior||prior.room!==room||typeof prior.joined!=='boolean'||typeof prior.uncertain!=='boolean'||typeof prior.signupPending!=='boolean'||typeof prior.blocked!=='boolean'||(prior.session!==null&&!validSession(prior.session))||((prior.joined||prior.uncertain)&&!prior.session&&!prior.blocked)))throw recoveryError();
+ if(prior){session=prior.session;joined=prior.joined;uncertain=prior.uncertain;signupPending=prior.signupPending;blocked=prior.blocked;hadRecord=true;return;}
+ if(hadRecord||session||joined)throw recoveryError();
+ // Migrate the existing tab once, if it still holds the old version's session.
+ try{prior=JSON.parse(sessionStorage.getItem(LEGACY_STORE)||'null');}catch{throw storageError();}
+ if(prior?.room===room&&prior?.key===key&&prior.session){
+  if(!validSession(prior.session))throw recoveryError();
+  session=prior.session;joined=prior.joined===true;uncertain=prior.uncertain===true;save();
+  try{sessionStorage.removeItem(LEGACY_STORE);}catch{}
+  return;
+ }
+ if(expectedRecord)throw recoveryError();
+ session=null;joined=false;uncertain=false;signupPending=false;blocked=false;
+}
+// Web Locks serialize refresh, signup, join and submit across tabs of this room.
+// Read the latest tokens under the same lock to avoid refresh-token rotation races.
+async function withRoomLock(fn){
+ if(!navigator.locks?.request)throw Error('Trình duyệt chưa hỗ trợ khóa phiên an toàn. Dùng Safari/Chrome phiên bản mới qua HTTPS.');
+ return navigator.locks.request(recordKey(),async()=>{
+  loadRecord();if(blocked||(signupPending&&!session))throw recoveryError();
+  return fn();
+ });
+}
+function blockSession(){session=null;joined=false;uncertain=false;signupPending=false;blocked=true;qr='';save();}
+
 function clearBallot(){ballot=null;selected.clear();resetNumberMode();if($('candidates').hasChildNodes())$('candidates').replaceChildren();hide($('ballot'),true);document.body.classList.remove('ballot-active');disable($('submit'),true);}
 async function req(path,data,auth=true,method='POST'){
  const h={apikey:key,Accept:'application/json'};if(auth){if(!session?.access_token)throw Error('Mất phiên đại biểu');h.Authorization='Bearer '+session.access_token;}if(data!==undefined)h['Content-Type']='application/json';
  const ctrl=new AbortController(),timer=setTimeout(()=>ctrl.abort(),18000);let r;try{r=await fetch(BASE+path,{method,headers:h,body:data===undefined?undefined:JSON.stringify(data),signal:ctrl.signal,cache:'no-store',redirect:'error',referrerPolicy:'no-referrer'});}catch{throw Error('Không kết nối được máy chủ. Kiểm tra mạng và thử kiểm tra trạng thái.');}finally{clearTimeout(timer);}
- let d=null;try{d=await r.json();}catch{}if(!r.ok){const invalid=d?.message==='SESSION_INVALID';const qrInvalid=path==='/rest/v1/rpc/v21_join_qr'&&r.status===404;const messages={QR_INVALID:'Mã QR không còn hiệu lực. Vui lòng quét mã mới.',VOTER_NOT_APPROVED:'Đại biểu chưa được duyệt. Vui lòng chờ ban tổ chức.',CREDENTIAL_INVALID:'Quyền bỏ phiếu không hợp lệ. Kiểm tra trạng thái.',ALREADY_VOTED:'Quyền bỏ phiếu đã sử dụng. Hãy kiểm tra trạng thái.',VOTING_NOT_OPEN:'Phòng chưa mở hoặc đã khóa bỏ phiếu.',JOIN_NOT_AVAILABLE:'Phòng không còn tiếp nhận yêu cầu tham gia.',JOIN_QUEUE_FULL:'Danh sách chờ đã đầy. Liên hệ ban tổ chức.',ACCESS_DENIED:'Không có quyền thực hiện. Liên hệ ban tổ chức.'};const reason=String(d?.message||'');const e=Error(invalid?'Phiên không còn hợp lệ. Liên hệ ban tổ chức để xác minh, không tự tạo phiên mới.':qrInvalid?(d?.message==='QR_INVALID'?'Mã QR đã hết hạn hoặc không còn hiệu lực. Vui lòng quét mã QR mới do ban tổ chức cung cấp.':'Không thể tham gia bằng mã QR này. Hãy thử mã mới; nếu vẫn lỗi, báo ban tổ chức.'):(Object.hasOwn(messages,reason)?messages[reason]:r.status===429?'Quá nhiều yêu cầu tham gia. Vui lòng chờ hoặc liên hệ ban tổ chức.':r.status>=500?'Máy chủ chưa xác nhận yêu cầu. Kiểm tra trạng thái.':'Máy chủ từ chối yêu cầu (HTTP '+r.status+').'));e.status=invalid?401:r.status;throw e;}return d;
+ let d=null;try{d=await r.json();}catch{}if(!r.ok){const invalid=d?.message==='SESSION_INVALID';const qrInvalid=path==='/rest/v1/rpc/v21_join_qr'&&r.status===404;const messages={QR_INVALID:'Mã QR không còn hiệu lực. Vui lòng quét mã mới.',VOTER_NOT_APPROVED:'Đại biểu chưa được duyệt. Vui lòng chờ ban tổ chức.',CREDENTIAL_INVALID:'Quyền bỏ phiếu không hợp lệ. Kiểm tra trạng thái.',ALREADY_VOTED:'Quyền bỏ phiếu đã sử dụng. Hãy kiểm tra trạng thái.',VOTING_NOT_OPEN:'Phòng chưa mở hoặc đã khóa bỏ phiếu.',JOIN_NOT_AVAILABLE:'Phòng không còn tiếp nhận yêu cầu tham gia.',JOIN_QUEUE_FULL:'Danh sách chờ đã đầy. Liên hệ ban tổ chức.',ACCESS_DENIED:'Không có quyền thực hiện. Liên hệ ban tổ chức.'};const reason=String(d?.message||'');const e=Error(invalid?'Phiên không còn hợp lệ. Liên hệ ban tổ chức để xác minh, không tự tạo phiên mới.':qrInvalid?(d?.message==='QR_INVALID'?'Mã QR đã hết hạn hoặc không còn hiệu lực. Vui lòng quét mã QR mới do ban tổ chức cung cấp.':'Không thể tham gia bằng mã QR này. Hãy thử mã mới; nếu vẫn lỗi, báo ban tổ chức.'):(Object.hasOwn(messages,reason)?messages[reason]:r.status===429?'Quá nhiều yêu cầu tham gia. Vui lòng chờ hoặc liên hệ ban tổ chức.':r.status>=500?'Máy chủ chưa xác nhận yêu cầu. Kiểm tra trạng thái.':'Máy chủ từ chối yêu cầu (HTTP '+r.status+').'));e.status=invalid?401:r.status;e.reason=reason;throw e;}return d;
 }
-function take(s){if(typeof s?.access_token!=='string'||typeof s?.refresh_token!=='string'||s.user?.is_anonymous!==true)throw Error('Phiên ẩn danh không hợp lệ.');session={access_token:s.access_token,refresh_token:s.refresh_token,expires_at:Number(s.expires_at)||Math.floor(Date.now()/1000)+Number(s.expires_in||3600)};save();}
+function take(s){if(typeof s?.access_token!=='string'||typeof s?.refresh_token!=='string'||s.user?.is_anonymous!==true)throw Error('Phiên ẩn danh không hợp lệ.');session={access_token:s.access_token,refresh_token:s.refresh_token,expires_at:Number(s.expires_at)||Math.floor(Date.now()/1000)+Number(s.expires_in||3600)};signupPending=false;save();}
 async function fresh(){if(!session)throw Error('Phiên chưa được thiết lập.');if(session.expires_at-Date.now()/1000<90){take(await req('/auth/v1/token?grant_type=refresh_token',{refresh_token:session.refresh_token},false));}}
 async function rpc(name,args={}){await fresh();return req('/rest/v1/rpc/'+name,{p_election_id:room,...args});}
 function validRoom(d){return d?.ok===true&&d.election_id===room;}
 function validTitle(t){return typeof t==='string'&&t.startsWith('TEST V21 ALPHA3 - ')&&t.endsWith(' - '+room.slice(0,8));}
 function count(){connection();if(!ballot)return;const n=selected.size,l=ballot.selection_limit;text($('count'),numberError?'STT chưa hợp lệ':`Đã chọn ${n}/${l}`);$('selection-progress').max=l;$('selection-progress').value=numberError?0:n;const exact=ballot.selection_rule==='exact';text($('count-hint'),busy?'Đang xử lý':uncertain?'Chờ đối chiếu':navigator.onLine===false||!last?.can_vote?'Chưa thể nộp':numberError?'Sửa STT để tiếp tục':exact&&n<l?`Còn thiếu ${l-n}`:n===0?'Phiếu trắng':'Đủ điều kiện chọn');disable($('submit'),!!numberError||busy||uncertain||navigator.onLine===false||!last?.can_vote||(ballot.selection_rule==='exact'?n!==l:n>l));for(const input of $('candidates').querySelectorAll('input'))disable(input,busy||uncertain||(!input.checked&&n>=l));disable($('mode-touch'),busy||uncertain||!!numberError);disable($('mode-number'),busy||uncertain);disable($('number-input'),busy||uncertain);disable($('number-clear'),busy||uncertain);for(const b of $('number-keypad').querySelectorAll('button'))disable(b,busy||uncertain);}
 function renderBallot(d){if(!validRoom(d)||!validTitle(d.title)||d.status!=='open'||!['exact','at_most'].includes(d.selection_rule)||!Number.isInteger(d.selection_limit)||d.selection_limit<1||!Array.isArray(d.candidates)||d.candidates.length!==d.candidate_count||d.selection_limit>d.candidates.length||d.candidates.some(x=>!Number.isInteger(x.candidate_no)||x.candidate_no<1||typeof x.full_name!=='string')||new Set(d.candidates.map(x=>x.candidate_no)).size!==d.candidates.length)throw Error('Lá phiếu mô phỏng không hợp lệ.');ballot=d;selected.clear();resetNumberMode();text($('candidate-total'),d.candidates.length+' ứng viên');$('rule').textContent=(d.selection_rule==='exact'?'Chọn đúng ':'Chọn tối đa ')+d.selection_limit+' ứng viên.';const nodes=d.candidates.map(c=>{const label=document.createElement('label');label.className='choice';const input=document.createElement('input');input.type='checkbox';input.dataset.candidateNo=String(c.candidate_no);const text=document.createElement('span');text.textContent=c.candidate_no+'. '+c.full_name;input.addEventListener('change',()=>{if(input.checked&&selected.size<d.selection_limit)selected.add(c.candidate_no);else {selected.delete(c.candidate_no);input.checked=false;}count();});label.append(input,text);return label;});$('candidates').replaceChildren(...nodes);$('ballot').hidden=false;document.body.classList.add('ballot-active');count();}
-async function inspect(){const d=await rpc('v21_my_voter_status');if(!validRoom(d)||!validTitle(d.title)||!['pending','approved','rejected','revoked'].includes(d.request_status)||!['draft','waiting','open','closed'].includes(d.election_status)||typeof d.can_vote!=='boolean'||typeof d.ballot_submitted!=='boolean'||typeof d.display_ref!=='string'||!/^[A-F0-9]{12}$/.test(d.display_ref))throw Error('Trạng thái phòng mô phỏng không hợp lệ.');last=d;verifiedAt=Date.now();joined=true;save();connection();text($('title'),d.title);text($('ref'),d.display_ref);hide($('refbox'),false);hide($('join'),true);hide($('refresh'),false);hide($('leave'),false);
+async function inspect(){const d=await rpc('v21_my_voter_status');if(!validRoom(d)||!validTitle(d.title)||!['pending','approved','rejected','revoked'].includes(d.request_status)||!['draft','waiting','open','closed'].includes(d.election_status)||typeof d.can_vote!=='boolean'||typeof d.ballot_submitted!=='boolean'||typeof d.display_ref!=='string'||!/^[A-F0-9]{12}$/.test(d.display_ref))throw Error('Trạng thái phòng mô phỏng không hợp lệ.');last=d;verifiedAt=Date.now();joined=true;save();connection();text($('title'),d.title);text($('ref'),d.display_ref);hide($('refbox'),false);hide($('join'),true);hide($('refresh'),false);hide($('leave'),false);hide($('logout'),false);
  if(d.ballot_submitted){clearBallot();uncertain=false;save();connection();state('Đã nộp phiếu thành công. Cảm ơn đại biểu.','success','✓ ĐÃ NỘP PHIẾU');say();return;}
  if(d.election_status==='closed'){clearBallot();uncertain=false;save();connection();state('Phòng đã khóa. Không thể nộp phiếu.','neutral','PHÒNG ĐÃ KHÓA');return;}
  if(d.request_status==='revoked'||d.request_status==='rejected'){clearBallot();state(d.request_status==='revoked'?'Quyền trên thiết bị này đã bị thu hồi. Liên hệ ban tổ chức nếu cần.':'Yêu cầu tham gia bị từ chối.','danger',d.request_status==='revoked'?'ĐÃ THU HỒI':'ĐÃ TỪ CHỐI');return;}
@@ -99,32 +138,60 @@ async function inspect(){const d=await rpc('v21_my_voter_status');if(!validRoom(
  if(d.request_status!=='approved'||d.election_status!=='open'||d.credential_valid!==true)throw Error('Quyền bỏ phiếu không nhất quán.');
  state('Đang bỏ phiếu. Vui lòng kiểm tra lựa chọn trước khi gửi.','ready','ĐANG BỎ PHIẾU');if(!ballot)renderBallot(await rpc('v21_get_ballot'));if(uncertain){uncertain=false;save();delete $('message').dataset.pollError;say('Máy chủ báo chưa ghi nhận phiếu. Kiểm tra lựa chọn trước khi gửi lại thủ công.');}count();
 }
-async function action(fn){if(busy||stopped)return;busy=true;$('join').disabled=true;$('refresh').disabled=true;$('leave').disabled=true;count();try{if(pollTask)await pollTask;await fn();}catch(e){last=null;say(e.message||'Có lỗi.');if(e.status===401){clearBallot();state('Phiên không còn hợp lệ. Liên hệ ban tổ chức để chuyển quyền nếu cần.');}}finally{busy=false;$('join').disabled=false;$('refresh').disabled=false;$('leave').disabled=false;count();}}
-$('join').addEventListener('click',()=>action(async()=>{if(!QR.test(qr))throw Error('Hãy quét lại QR còn hiệu lực.');say();if(!session){take(await req('/auth/v1/signup',{data:{v21_test:'alpha3'}},false));}await fresh();const d=await rpc('v21_join_qr',{p_qr_token:qr});if(!validRoom(d)||!/^[A-F0-9]{12}$/.test(d.display_ref))throw Error('Chưa xác nhận yêu cầu tham gia.');joined=true;qr='';save();$('join').hidden=true;$('refresh').hidden=false;$('leave').hidden=false;await inspect();}));
-$('refresh').addEventListener('click',()=>action(async()=>{say();await inspect();if(uncertain&&last?.can_vote){uncertain=false;say('Máy chủ báo chưa ghi nhận phiếu. Kiểm tra lựa chọn trước khi gửi lại thủ công.');}}));
+async function action(fn){if(busy||stopped)return;busy=true;for(const id of ['join','refresh','leave','logout'])disable($(id),true);count();try{if(pollTask)await pollTask;await withRoomLock(fn);}catch(e){last=null;clearBallot();say(e.message||'Có lỗi.');if(e.status===401||blocked||signupPending&&!session){state('Phiên cần xác minh. Liên hệ ban tổ chức; không tự tạo mã mới.','warning','CẦN XÁC MINH');hide($('join'),true);}}finally{busy=false;for(const id of ['join','refresh','leave','logout'])disable($(id),false);count();}}
+$('join').addEventListener('click',()=>action(async()=>{
+ say();if(joined){await inspect();return;}
+ if(!QR.test(qr))throw Error('Hãy quét lại QR còn hiệu lực.');
+ if(!session){
+  // Persist the attempt BEFORE signup. If its response is lost, do not silently create another identity.
+  signupPending=true;save();
+  try{take(await req('/auth/v1/signup',{data:{v21_test:'alpha3'}},false));}
+  catch(e){if([400,422,429].includes(e.status)&&!session){signupPending=false;save();}throw e;}
+ }
+ // A previous join response may have been lost. Recover the existing request before trying the QR.
+ try{await inspect();qr='';return;}catch(e){if(e.status!==404||e.reason!=='REQUEST_NOT_FOUND')throw e;}
+ const d=await rpc('v21_join_qr',{p_qr_token:qr});if(!validRoom(d)||!/^[A-F0-9]{12}$/.test(d.display_ref))throw Error('Chưa xác nhận yêu cầu tham gia.');joined=true;qr='';save();$('join').hidden=true;$('refresh').hidden=false;$('leave').hidden=false;$('logout').hidden=false;await inspect();
+}));
+$('refresh').addEventListener('click',()=>action(async()=>{say();await inspect();if(uncertain&&last?.can_vote){uncertain=false;save();say('Máy chủ báo chưa ghi nhận phiếu. Kiểm tra lựa chọn trước khi gửi lại thủ công.');}}));
 $('submit').addEventListener('click',()=>action(async()=>{if(!ballot||!last?.can_vote||uncertain||numberError||navigator.onLine===false)return;const choices=[...selected].sort((a,b)=>a-b),n=ballot.selection_limit;if((ballot.selection_rule==='exact'&&choices.length!==n)||choices.length>n)return;if(!await confirmVoter(choices.length?'Xác nhận nộp phiếu':'Xác nhận phiếu trắng',choices.length?`Bạn đã chọn ${choices.length} ứng viên.\nSau khi máy chủ nhận phiếu thành công, không thể sửa hoặc xem lại lựa chọn.`:'Bạn chưa chọn ứng viên nào. Đây là phiếu trắng. Sau khi máy chủ nhận phiếu, không thể sửa lại.',choices.length?'Xác nhận nộp':'Nộp phiếu trắng',choices.length?'normal':'danger'))return;const shownBallot=ballot;await inspect();if(navigator.onLine===false||!last?.can_vote||last.ballot_submitted||ballot!==shownBallot||uncertain){say('Chưa thể nộp phiếu. Kiểm tra trạng thái hoặc liên hệ ban tổ chức.');return;}uncertain=true;save();count();say('Đang gửi phiếu…');try{const d=await rpc('v21_submit_ballot',{p_choices:choices});if(!validRoom(d)||d.status!=='accepted'||d.ballot_submitted!==true)throw Error('Chưa xác nhận kết quả gửi.');last={...last,ballot_submitted:true,can_vote:false};uncertain=false;save();clearBallot();connection();state('Đã nộp phiếu thành công. Cảm ơn đại biểu.','success','✓ ĐÃ NỘP PHIẾU');say();}catch{say('Chưa xác định kết quả gửi. Nhấn Kiểm tra trạng thái; không tự động gửi lại.');try{await inspect();}catch{} }}));
-$('leave').addEventListener('click',()=>action(async()=>{if(!await confirmVoter('Thoát phiên đại biểu','Nếu chưa nộp phiếu, cần ban tổ chức xác minh để chuyển quyền khi mất phiên.','Thoát phiên','danger'))return;let ok=true;try{await fresh();await req('/auth/v1/logout?scope=local',undefined);}catch{ok=false;}erase();clearBallot();stopped=true;$('refbox').hidden=true;$('leave').hidden=true;$('refresh').hidden=true;$('join').hidden=true;state('Đã thoát khỏi trang đại biểu.');say(ok?'':'Chưa xác nhận đăng xuất máy chủ; đã xóa phiên cục bộ.');}));
+$('leave').addEventListener('click',()=>action(async()=>{
+ if(!await confirmVoter('Tạm rời trang','Phiên đại biểu được giữ trên trình duyệt này. Khi quay lại bằng QR, hệ thống sẽ kiểm tra trạng thái cũ. Lựa chọn chưa nộp không được lưu.','Tạm rời trang'))return;
+ save();clearBallot();stopped=true;location.replace('../index.html');
+}));
+$('logout').addEventListener('click',()=>action(async()=>{
+ if(!await confirmVoter('Đăng xuất thực sự','Chỉ dùng trên thiết bị dùng chung hoặc khi kết thúc sử dụng. Phiên cũ sẽ bị xóa khỏi trình duyệt; không tự cấp mã mới cho phòng này. Nếu cần tham gia lại, báo ban tổ chức xác minh và chuyển quyền.','Đăng xuất','danger'))return;
+ let ok=true;try{await fresh();await req('/auth/v1/logout?scope=local',undefined);}catch{ok=false;}
+ blockSession();clearBallot();stopped=true;for(const id of ['refbox','leave','logout','refresh','join'])hide($(id),true);
+ state('Đã xóa phiên trên thiết bị. Liên hệ ban tổ chức nếu cần quay lại.');say(ok?'':'Chưa xác nhận đăng xuất máy chủ. Không tạo phiên mới; báo ban tổ chức.');
+}));
 function init(hash=location.hash){
  const fixedKey=window.BAUCU_CONFIG.publishableKey;
- let prior=null;try{prior=JSON.parse(sessionStorage.getItem(STORE)||'null');}catch{}
  const f=new URLSearchParams(hash.slice(1)),r=f.get('room'),t=f.get('qr');
  if(location.hash)history.replaceState(null,'',location.pathname);
  if(!KEY.test(fixedKey)){state('Chưa cấu hình máy chủ. Liên hệ ban tổ chức.');return;}
  key=fixedKey;
  if(hash){
   if(f.getAll('room').length!==1||f.getAll('qr').length!==1||[...f.keys()].some(k=>k!=='room'&&k!=='qr')||!UUID.test(r||'')||!QR.test(t||'')){state('QR không hợp lệ. Hãy quét mã mới từ ban tổ chức.');return;}
-  room=r;qr=t;
-  if(prior&&prior.room!==room&&prior.session){state('Tab này đang giữ phiên phòng khác. Dùng tab riêng hoặc báo ban tổ chức.');return;}
- }else if(prior&&UUID.test(prior.room||'')&&prior.key===key){room=prior.room;}else{state('Hãy quét Smart QR do ban tổ chức cung cấp.');return;}
- if(prior?.room===room&&prior?.key===key&&prior.session?.access_token){session=prior.session;joined=prior.joined===true;uncertain=prior.uncertain===true;}
- if(joined){if(uncertain)say('Phiên trước chưa xác định kết quả gửi. Đang kiểm tra máy chủ, không tự gửi lại.');connection();$('refresh').hidden=false;$('leave').hidden=false;action(inspect);}
- else if(qr){state('Sẵn sàng tham gia. Không cần email hoặc mật khẩu.','neutral','THAM GIA PHÒNG');$('join').hidden=false;$('leave').hidden=!session;}
- else{state('Chưa hoàn thành tham gia. Quét lại Smart QR còn hiệu lực.');$('leave').hidden=!session;}
+  room=r.toLowerCase();qr=t;
+ }else{
+  try{const pointer=sessionStorage.getItem(TAB_ROOM),old=JSON.parse(sessionStorage.getItem(LEGACY_STORE)||'null');room=UUID.test(pointer||'')?pointer:old?.key===key&&UUID.test(old.room||'')?old.room:'';}catch{state(storageError().message);return;}
+  if(!room){state('Hãy quét Smart QR do ban tổ chức cung cấp.');return;}
+ }
+ try{expectedRecord=sessionStorage.getItem(TAB_ROOM)===room;sessionStorage.setItem(TAB_ROOM,room);}catch{state(storageError().message);return;}
+ action(async()=>{
+  // Probe storage before exposing signup, even in browsers that deny writes in private mode.
+  if(!hadRecord){save();}
+  if(joined){qr='';if(uncertain)say('Phiên trước chưa xác định kết quả gửi. Đang kiểm tra máy chủ, không tự gửi lại.');hide($('refresh'),false);hide($('leave'),false);hide($('logout'),false);await inspect();}
+  else if(qr){state('Sẵn sàng tham gia. Không cần email hoặc mật khẩu.','neutral','THAM GIA PHÒNG');hide($('join'),false);hide($('leave'),!session);hide($('logout'),!session);}
+  else{state('Chưa hoàn thành tham gia. Quét lại Smart QR còn hiệu lực.');hide($('leave'),!session);hide($('logout'),!session);}
+ });
 }
+// Scanning another QR into an existing tab may only change the fragment.
+window.addEventListener('hashchange',()=>{if(location.hash)location.reload();});
 // Silent read-only polling: never disable buttons or rebuild an unchanged ballot.
 function pollStatus(){
  if(pollTask||!joined||busy||stopped||navigator.onLine===false||document.hidden||last?.ballot_submitted||last?.election_status==='closed')return;
- pollTask=(async()=>{try{await inspect();if(!uncertain&&$('message').dataset.pollError==='1'){say();delete $('message').dataset.pollError;}}catch(e){last=null;count();if(e.status===401){clearBallot();state('Phiên không còn hợp lệ. Liên hệ ban tổ chức.');}if(!uncertain){$('message').dataset.pollError='1';say(e.message||'Chưa cập nhật được trạng thái.');}}finally{pollTask=null;}})();
+ pollTask=(async()=>{try{await withRoomLock(inspect);if(!uncertain&&$('message').dataset.pollError==='1'){say();delete $('message').dataset.pollError;}}catch(e){last=null;count();if(e.status===401||blocked||signupPending&&!session){clearBallot();state('Phiên không còn hợp lệ. Liên hệ ban tổ chức.');hide($('join'),true);}if(!uncertain){$('message').dataset.pollError='1';say(e.message||'Chưa cập nhật được trạng thái.');}}finally{pollTask=null;}})();
  return pollTask;
 }
 init();setInterval(pollStatus,8000+Math.floor(Math.random()*4000));
