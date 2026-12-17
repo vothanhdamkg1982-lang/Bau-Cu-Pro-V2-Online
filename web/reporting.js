@@ -8,9 +8,9 @@ const fmt=v=>Number(v).toLocaleString('vi-VN',{maximumFractionDigits:2});
 const integer=v=>typeof v==='number'&&Number.isSafeInteger(v)&&v>=0;
 const text=v=>typeof v==='string'&&v.length<=2000;
 const validPercent=v=>typeof v==='number'&&Number.isFinite(v)&&v>=0&&v<=100;
-const disclaimer='EB100 ONLINE · BẢN MÔ PHỎNG — Không dùng cho bầu cử chính thức. Không tuyên bố người trúng cử. Tỷ lệ ứng viên tính trên số phiếu đã nhận.';
-const release='V2.1 Stable – EB100 ONLINE';
-const reportKicker='BẦU CỬ PRO V2.1 STABLE – EB100 ONLINE · BẢN MÔ PHỎNG';
+const disclaimer='BẢN MÔ PHỎNG — Không dùng cho bầu cử chính thức. Không tuyên bố người trúng cử. Tỷ lệ ứng viên tính trên số phiếu đã nhận.';
+const release='V2.1 Stable';
+const reportKicker='BẦU CỬ PRO V2.1 STABLE · BẢN MÔ PHỎNG';
 const credit='Tác giả phần mềm: Võ Thanh Đậm';
 const labels=['Hạng','STT','Ứng viên giả định','Số phiếu','Tỷ lệ'];
 function validate(r){
