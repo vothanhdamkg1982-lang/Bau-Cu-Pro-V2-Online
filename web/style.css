@@ -104,3 +104,22 @@ main{width:min(1800px,100%);padding:22px clamp(12px,2vw,28px) 36px}
 .rc88-notice{border-left:4px solid #176da5;overflow-wrap:anywhere}
 .rc88-notice.error{border-left-color:#b32635}
 @media(max-width:480px){#rc3-dialog{padding:16px}#rc3-dialog .actions{display:grid;grid-template-columns:1fr 1fr}#rc3-dialog .actions button{min-width:0}}
+
+/* GD07.2 – compact A4 reports; screen layout and server behavior unchanged. */
+@media print {
+  @page { size:A4; margin:11mm 13mm; }
+  body.report-printing > .print-sheet { font-family:"Times New Roman",serif; font-size:10.5pt; line-height:1.14; }
+  .print-sheet h1 { font-size:18pt; line-height:1.12; margin:3pt 0 5pt; }
+  .print-sheet h2 { font-size:12pt; line-height:1.12; margin:5pt 0 2pt; break-after:avoid; }
+  .print-sheet p { margin:1pt 0; }
+  .print-sheet .print-credit { text-align:center; font-size:9pt; color:#36516d; }
+  .print-sheet .print-warning { font-size:9pt; padding:3pt; line-height:1.15; }
+  .print-sheet table { font-size:10pt; line-height:1.12; margin:3pt 0; }
+  .print-sheet th,.print-sheet td { padding:1.5pt 4pt; }
+  .print-sheet .print-chart { margin:4pt 0; padding:0; }
+  .print-sheet .print-chart h3 { font-size:11pt; margin:2pt 0; }
+  .print-sheet .report-chart-row { grid-template-columns:2fr 2fr 1fr; gap:8pt; margin:0; line-height:1.1; }
+  .print-sheet .report-chart-row strong { grid-column:auto; }
+  .print-sheet .print-chart progress { height:8pt; }
+}
+@media screen and (max-width:520px) { .top .version { white-space:normal; text-align:right; } }
