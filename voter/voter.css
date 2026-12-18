@@ -14,3 +14,6 @@
 #rc88-confirm button{width:100%;min-height:48px;margin:0;padding:10px 8px;white-space:normal}
 #rc88-confirm[data-tone="danger"] #rc88-ok{background:#a92536;color:#fff}
 #rc88-confirm button:focus-visible,#rc3-dialog button:focus-visible{outline:3px solid #2479b3;outline-offset:2px}
+
+/* V2.1.1 hotfix: controls required by voter.js session recovery flow. */
+.rejoin-panel{margin:14px 0;padding:14px;background:#f1f6fb;border:1px solid #d7e3ed;border-radius:10px}.rejoin-panel label{display:block;font-weight:700;margin-bottom:6px}.rejoin-panel input{display:block;width:100%;min-height:46px;padding:10px 12px;border:1px solid #9fb9cd;border-radius:8px;font:600 15px system-ui;letter-spacing:.5px}
